@@ -3,6 +3,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { Link, useLocation } from "react-router-dom";
 
 import { CanvasConnectionRequired } from "@/components/common/CanvasConnectionRequired";
+import { ReturnToChatButton } from "@/components/common/ReturnToChatButton";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardFooter, CardHeader, CardTitle } from "@/components/ui/card";
 import { useAuth } from "@/contexts/AuthContext";
@@ -706,6 +707,7 @@ export function InstructorQuizCreatePage() {
 
   return (
     <div className={pageShellNarrow}>
+      <ReturnToChatButton conversationId={seededDraft?.conversationId} />
       <header className="space-y-1">
         <h1 className="text-2xl font-semibold tracking-tight">AI Quiz Creator</h1>
         <p className="text-sm text-muted-foreground">

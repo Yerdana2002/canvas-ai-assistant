@@ -5,6 +5,8 @@ import type {
   AssistantResponse,
   ChatMessage,
   PendingActionStatus,
+  TraceNode,
+  TracePayload,
 } from "@/types/chat";
 import type { LlmProviderSettings } from "@/types/llmProvider";
 
@@ -26,6 +28,8 @@ export interface SendAssistantMessageOptions {
   context?: AssistantContext;
   modelSettings?: LlmProviderSettings;
   signal?: AbortSignal;
+  /** Ask the backend to record how it reaches this answer. */
+  graphical?: boolean;
 }
 
 export interface AssistantMessageResult extends AssistantResponse {
@@ -45,6 +49,13 @@ interface ChatApiResponse {
    * than the client asked for — see ChatResponse in schemas/chat.py. */
   course_id?: number | null;
   course_name?: string | null;
+  /** How the turn was worked out — see ChatResponse.trace in schemas/chat.py.
+   * Null unless the request asked for it AND the turn had more than one step
+   * worth drawing. */
+  trace?: {
+    total_ms: number;
+    nodes: Array<Record<string, unknown>>;
+  } | null;
 }
 
 export interface ConversationMessage {
@@ -96,6 +107,46 @@ export interface ListConversationsOptions {
   offset?: number;
 }
 
+/** snake_case wire shape → the camelCase type the UI uses.
+ *
+ * Validates rather than casts. A node missing an id or parents would break
+ * layout with a confusing error deep in an SVG path; dropping the trace loses
+ * an optional flourish, which is the right way for this feature to fail. */
+function readTracePayload(
+  raw: ChatApiResponse["trace"],
+): TracePayload | undefined {
+  if (!raw || !Array.isArray(raw.nodes) || raw.nodes.length < 2) {
+    return undefined;
+  }
+  const nodes: TraceNode[] = [];
+  for (const entry of raw.nodes) {
+    const id = entry.id;
+    if (typeof id !== "string") {
+      return undefined;
+    }
+    nodes.push({
+      id,
+      parents: Array.isArray(entry.parents)
+        ? entry.parents.filter((p): p is string => typeof p === "string")
+        : [],
+      kind: typeof entry.kind === "string" ? entry.kind : "step",
+      title: typeof entry.title === "string" ? entry.title : "Step",
+      bubble: typeof entry.bubble === "string" ? entry.bubble : "",
+      detail:
+        entry.detail && typeof entry.detail === "object"
+          ? (entry.detail as Record<string, unknown>)
+          : {},
+      status: typeof entry.status === "string" ? entry.status : "ok",
+      startedMs: typeof entry.started_ms === "number" ? entry.started_ms : 0,
+      durationMs: typeof entry.duration_ms === "number" ? entry.duration_ms : 0,
+    });
+  }
+  return {
+    totalMs: typeof raw.total_ms === "number" ? raw.total_ms : 0,
+    nodes,
+  };
+}
+
 function toAssistantMessageResult(
   response: ChatApiResponse,
 ): AssistantMessageResult {
@@ -131,9 +182,14 @@ function toAssistantMessageResult(
         }
       : undefined);
 
+  // Read off the envelope, not out of `reply`: the trace is deliberately not
+  // part of the payload that gets persisted and replayed to the model.
+  const trace = readTracePayload(response.trace);
+
   return {
     ...mapped,
     ...(resolvedCourse ? { resolvedCourse } : {}),
+    ...(trace ? { trace } : {}),
     conversationId: response.conversation_id,
     pendingMessageId,
     isError: Boolean(response.is_error || response.reply?.error),
@@ -324,6 +380,10 @@ export async function sendAssistantMessage(
         local_course_id: options.localCourseId,
         pending_message_id: options.pendingMessageId,
         deferred_request_id: options.deferredRequestId,
+        // Omitted rather than sent as false. ChatRequest.graphical already
+        // defaults to false, so the two are identical on the server, and the
+        // overwhelmingly common request stays exactly the shape it was.
+        graphical: options.graphical || undefined,
         model_settings: modelSettings
           ? {
               provider: modelSettings.provider,

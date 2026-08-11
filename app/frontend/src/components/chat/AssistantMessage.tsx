@@ -6,6 +6,7 @@ import { ActionCard } from "@/components/chat/ActionCard";
 import { ExplanationCard } from "@/components/chat/ExplanationCard";
 import { PendingActionControls } from "@/components/chat/PendingActionControls";
 import { RiskAlerts } from "@/components/chat/RiskAlerts";
+import { TracePanel } from "@/components/chat/trace/TracePanel";
 import type { ChatMessage } from "@/types/chat";
 
 interface AssistantMessageProps {
@@ -187,6 +188,21 @@ export function AssistantMessage({
             }
             onRename={canActOnPending ? onRenamePendingAction : undefined}
           />
+        ) : null}
+
+        {/* Below the action card, above the timestamp: the working belongs
+            after the answer and the thing the instructor is being asked to
+            approve, not in front of them. */}
+        {message.trace ? <TracePanel trace={message.trace} /> : null}
+
+        {/* Asked for, and none came back. Saying so is the whole point: a
+            silent nothing is indistinguishable from a broken toggle, which is
+            how this feature first appeared to not work at all. */}
+        {message.traceRequested && !message.trace ? (
+          <p className="rounded-lg border border-dashed px-3 py-2 text-xs text-muted-foreground">
+            Graphical was on, but this turn had no steps worth drawing — it was
+            answered in one move.
+          </p>
         ) : null}
 
         {message.handoffDismissed && !showPendingControls ? (

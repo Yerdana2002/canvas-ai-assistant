@@ -38,6 +38,7 @@ from app.services.deferred_assistant import (
     get_deferred_request_for_resume,
     list_deferred_assistant_requests,
 )
+from app.services.trace import use_trace
 from app.services.workflow import pause_workflow, rename_workflow, resume_workflow
 
 router = APIRouter(prefix="/chat", tags=["chat"])
@@ -158,16 +159,24 @@ async def chat(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    conversation, reply, is_error = await handle_chat_message(
-        db,
-        current_user,
-        body.message,
-        body.local_course_id,
-        body.conversation_id,
-        body.pending_message_id,
-        body.model_settings.model_dump(exclude_none=True) if body.model_settings else None,
-        body.deferred_request_id,
-    )
+    # Wrapped here rather than inside handle_chat_message: the recorder rides a
+    # ContextVar, so it reaches every resolver in the call tree from this one
+    # place without re-indenting an eight-hundred-line function that has a
+    # dozen return statements. With graphical off, use_trace yields None and
+    # every emit() in the tree is a no-op — the turn runs the code it always
+    # ran.
+    with use_trace(body.graphical) as recorder:
+        conversation, reply, is_error = await handle_chat_message(
+            db,
+            current_user,
+            body.message,
+            body.local_course_id,
+            body.conversation_id,
+            body.pending_message_id,
+            body.model_settings.model_dump(exclude_none=True) if body.model_settings else None,
+            body.deferred_request_id,
+        )
+        trace = recorder.payload() if recorder is not None else None
     # A conversation id that isn't the one the client sent means the server
     # re-routed this turn (handle_chat_message → _find_or_fork_conversation_for_course,
     # after the instructor accepted a course-switch offer). Only then is the
@@ -181,6 +190,7 @@ async def chat(
         is_error=is_error,
         course_id=conversation.course_id if moved else None,
         course_name=conversation.course_name if moved else None,
+        trace=trace,
     )
 
 

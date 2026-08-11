@@ -13,6 +13,7 @@ import { useNavigate } from "react-router-dom";
 import { AssistantMessage } from "@/components/chat/AssistantMessage";
 import { ChatInput } from "@/components/chat/ChatInput";
 import { LoadingIndicator } from "@/components/chat/LoadingIndicator";
+import { TraceOverlay } from "@/components/chat/trace/TraceOverlay";
 import { UserMessage } from "@/components/chat/UserMessage";
 import { ErrorAlert } from "@/components/common/ErrorAlert";
 import { Button } from "@/components/ui/button";
@@ -34,6 +35,7 @@ import {
 import { isCancellationPhrase } from "@/lib/chat-cancellation";
 import { setStoredDeferredDraft } from "@/lib/deferred-assistant-storage";
 import { mapChatReplyToAssistantResponse } from "@/lib/map-chat-reply";
+import { recallTurnTrace, rememberTurnTrace } from "@/lib/trace-session-store";
 import {
   AssistantApiError,
   cancelAssistantAction,
@@ -52,7 +54,7 @@ import {
   WorkflowHistoryApiError,
 } from "@/services/workflowHistory";
 import type { InstructorLlmProvider } from "@/services/instructorLlmProviders";
-import type { ChatMessage } from "@/types/chat";
+import type { ChatMessage, TracePayload } from "@/types/chat";
 import { mapWorkflowStatus } from "@/types/chat";
 import type { LlmProviderId, LlmProviderSettings } from "@/types/llmProvider";
 
@@ -168,6 +170,12 @@ interface ChatWindowProps {
   modelSettings?: LlmProviderSettings | null;
   llmProviders?: InstructorLlmProvider[];
   onModelProviderChange?: (providerId: LlmProviderId) => void;
+  /** Owned by the page, not here — see the note on its state declaration.
+   * This component is key-remounted on course sync / tab select / new chat,
+   * so anything it held itself would reset between the instructor flipping
+   * the switch and sending the message. */
+  isGraphical?: boolean;
+  onGraphicalChange?: (isOn: boolean) => void;
 }
 
 export interface ChatWindowHandle {
@@ -194,6 +202,8 @@ export const ChatWindow = forwardRef<ChatWindowHandle, ChatWindowProps>(function
   modelSettings = null,
   llmProviders = [],
   onModelProviderChange,
+  isGraphical = false,
+  onGraphicalChange,
 }, ref) {
   const navigate = useNavigate();
   const { accessToken, user } = useAuth();
@@ -214,6 +224,22 @@ export const ChatWindow = forwardRef<ChatWindowHandle, ChatWindowProps>(function
   const [conversationId, setConversationId] = useState<number | undefined>(
     () => initialChatState.conversationId,
   );
+  // Read inside the send callback, which is memoized on a dependency list this
+  // must not join — a toggle flip would otherwise rebuild the callback and
+  // remount the input mid-conversation.
+  const isGraphicalRef = useRef(isGraphical);
+  useEffect(() => {
+    isGraphicalRef.current = isGraphical;
+  }, [isGraphical]);
+  // The overlay for a graphical turn, and the reply it is sitting on top of.
+  // Non-null for the whole turn: it goes up when Enter is pressed, so the
+  // warm-up covers the wait itself rather than starting once the answer is
+  // already in hand.
+  const [graphicalTurn, setGraphicalTurn] = useState<{
+    responseReady: boolean;
+    trace?: TracePayload;
+  } | null>(null);
+  const heldCommitRef = useRef<(() => void) | null>(null);
   // A grouped send_message turn can resolve to more than one distinct
   // message, each independently confirmable/cancelable — so more than one
   // preview can be simultaneously pending, not just the single most recent
@@ -446,6 +472,26 @@ export const ChatWindow = forwardRef<ChatWindowHandle, ChatWindowProps>(function
           }];
         });
 
+        // The trace is not in messages.content and never will be, so the
+        // rebuild above drops it. Put this session's trace for this
+        // conversation back on the turn it belongs to — the last reply — or
+        // the graph disappears the instant a new chat's first turn adopts its
+        // conversation id. See lib/trace-session-store.ts.
+        const remembered = recallTurnTrace(conversation.id);
+        if (remembered) {
+          for (let index = restoredMessages.length - 1; index >= 0; index -= 1) {
+            if (restoredMessages[index].role !== "assistant") {
+              continue;
+            }
+            restoredMessages[index] = {
+              ...restoredMessages[index],
+              trace: remembered.trace,
+              traceRequested: remembered.requested,
+            };
+            break;
+          }
+        }
+
         const nextActivePendingMessageIds = restoredMessages
           .filter((entry) => entry.pendingActionStatus === "pending")
           .map((entry) => entry.pendingMessageId)
@@ -487,6 +533,13 @@ export const ChatWindow = forwardRef<ChatWindowHandle, ChatWindowProps>(function
       // the class" would open the assignment form and the message would be
       // gone — persisted on the server, never shown. There is no single
       // destination for a turn with several outcomes.
+      // Recorded before either branch appends, because both of them can be
+      // undone by a rehydrate seconds later — see lib/trace-session-store.ts.
+      rememberTurnTrace(response.conversationId, {
+        trace: response.trace,
+        requested: isGraphicalRef.current,
+      });
+
       const hasMoreCards = (response.additionalPreviews?.length ?? 0) > 0;
       if (response.navigateTo && response.autoNavigate !== false && !hasMoreCards) {
         const briefMsg: ChatMessage = {
@@ -497,6 +550,12 @@ export const ChatWindow = forwardRef<ChatWindowHandle, ChatWindowProps>(function
           conversationId: response.conversationId,
           explanation: response.explanation,
           interpretedAction: response.interpretedAction,
+          // Carried onto the handoff row too. This branch navigates away, so
+          // the trace would otherwise be dropped precisely on the turns that
+          // did the most work — and it is still here when the instructor comes
+          // back to the thread.
+          trace: response.trace,
+          traceRequested: isGraphicalRef.current,
         };
         setMessages((current) => [...current, briefMsg]);
         navigate(response.navigateTo.path, { state: response.navigateTo.state });
@@ -526,6 +585,12 @@ export const ChatWindow = forwardRef<ChatWindowHandle, ChatWindowProps>(function
         requiresCanvasToken: entry.requiresCanvasToken,
         deferredRequestId: entry.deferredRequestId,
         unverifiedClaims: entry.unverifiedClaims,
+        // Only ever on the primary row. An action plan's extra cards are
+        // separate outcomes of ONE traced turn, and hanging the same graph off
+        // each of them would offer the instructor the same seven steps three
+        // times over.
+        trace: entry === response ? response.trace : undefined,
+        traceRequested: entry === response ? isGraphicalRef.current : undefined,
       }));
 
       setMessages((current) => [...current, ...newMessages]);
@@ -556,6 +621,11 @@ export const ChatWindow = forwardRef<ChatWindowHandle, ChatWindowProps>(function
       startLoadingFeedback(userText);
       setError(null);
       setRetryMessage(userText);
+      // Up front, not on arrival: the warm-up exists to cover the wait, and a
+      // wait it only joins halfway through is just a late-arriving modal.
+      if (isGraphicalRef.current) {
+        setGraphicalTurn({ responseReady: false });
+      }
 
       // Only target a specific preview for modification when exactly one is
       // currently pending — with more than one open at once (a grouped
@@ -593,6 +663,7 @@ export const ChatWindow = forwardRef<ChatWindowHandle, ChatWindowProps>(function
           pendingMessageId: pendingMessageIdToSend,
           deferredRequestId: deferredRequestIdRef.current ?? undefined,
           modelSettings: modelSettings ?? undefined,
+          graphical: isGraphicalRef.current,
           signal: abortController.signal,
         });
 
@@ -611,28 +682,54 @@ export const ChatWindow = forwardRef<ChatWindowHandle, ChatWindowProps>(function
           onModifyContextConsumed?.();
         }
 
-        setConversationId(response.conversationId);
-        onConversationChange?.(response.conversationId);
-        if (response.resolvedCourse) {
-          onResolvedCourse?.({
-            ...response.resolvedCourse,
-            conversationId: response.conversationId,
-          });
+        // Everything the turn changes, in one closure so a graphical turn can
+        // run it later without reordering any of it. Adopting the conversation
+        // id is part of the commit rather than immediate on purpose: it is
+        // what triggers the rehydrate, and a rehydrate landing while the reply
+        // is still held would put the server's copy on screen first and then
+        // this one on top of it — the same reply, twice.
+        const commit = () => {
+          setConversationId(response.conversationId);
+          onConversationChange?.(response.conversationId);
+          if (response.resolvedCourse) {
+            onResolvedCourse?.({
+              ...response.resolvedCourse,
+              conversationId: response.conversationId,
+            });
+          }
+          if (response.requiresCanvasToken && user?.id) {
+            setStoredDeferredDraft(user.id, {
+              message: userText,
+              conversationId: response.conversationId,
+              deferredRequestId: response.deferredRequestId,
+            });
+            onDeferredRequest?.();
+          } else if (deferredRequestIdRef.current != null) {
+            deferredRequestIdRef.current = null;
+            onDeferredResumeComplete?.();
+          }
+          appendAssistantMessage(response);
+          setRetryMessage(null);
+        };
+
+        if (isGraphicalRef.current) {
+          // Hold the answer behind the overlay. The instructor asked for this
+          // explicitly — a turn that lands in three seconds is padded to about
+          // thirteen — and it is only defensible because Esc releases it and
+          // the same steps stay on the message afterwards.
+          heldCommitRef.current = commit;
+          setGraphicalTurn({ responseReady: true, trace: response.trace });
+          return;
         }
-        if (response.requiresCanvasToken && user?.id) {
-          setStoredDeferredDraft(user.id, {
-            message: userText,
-            conversationId: response.conversationId,
-            deferredRequestId: response.deferredRequestId,
-          });
-          onDeferredRequest?.();
-        } else if (deferredRequestIdRef.current != null) {
-          deferredRequestIdRef.current = null;
-          onDeferredResumeComplete?.();
-        }
-        appendAssistantMessage(response);
-        setRetryMessage(null);
+
+        commit();
       } catch (requestError) {
+        // Nothing to play and nothing to hold. Whatever went wrong, the
+        // instructor sees it now rather than after a thirteen-second
+        // animation of an assistant that never answered.
+        heldCommitRef.current = null;
+        setGraphicalTurn(null);
+
         if (isAbortError(requestError)) {
           setMessages((current) => [
             ...current,
@@ -659,7 +756,12 @@ export const ChatWindow = forwardRef<ChatWindowHandle, ChatWindowProps>(function
         }
         isDeliveringRef.current = false;
         clearLoadingFeedback();
-        setIsLoading(false);
+        // Stays true while a reply is held: it is what disables the composer,
+        // and letting a second turn start behind the overlay would append two
+        // replies out of order.
+        if (!heldCommitRef.current) {
+          setIsLoading(false);
+        }
       }
     },
     [
@@ -1114,7 +1216,34 @@ export const ChatWindow = forwardRef<ChatWindowHandle, ChatWindowProps>(function
     abortControllerRef.current?.abort();
   }, []);
 
+  /** Playback ended, was skipped, or had nothing to draw: let the reply out. */
+  const releaseHeldReply = useCallback(() => {
+    const commit = heldCommitRef.current;
+    heldCommitRef.current = null;
+    setGraphicalTurn(null);
+    setIsLoading(false);
+    commit?.();
+  }, []);
+
+  // A reply must never be lost to a navigate or a remount mid-animation. If
+  // this component goes away while holding one, commit it on the way out.
+  useEffect(
+    () => () => {
+      heldCommitRef.current?.();
+      heldCommitRef.current = null;
+    },
+    [],
+  );
+
   return (
+    <>
+      {graphicalTurn ? (
+        <TraceOverlay
+          responseReady={graphicalTurn.responseReady}
+          trace={graphicalTurn.trace}
+          onDone={releaseHeldReply}
+        />
+      ) : null}
     <Card className="flex h-full min-h-0 min-w-0 flex-1 flex-col overflow-hidden shadow-md ring-1 ring-border/60">
       <CardContent className="flex min-h-0 flex-1 flex-col gap-2 px-1 pt-1 pb-0">
         {onStartNewChat ? (
@@ -1235,8 +1364,11 @@ export const ChatWindow = forwardRef<ChatWindowHandle, ChatWindowProps>(function
           modelSettings={modelSettings}
           llmProviders={llmProviders}
           onModelProviderChange={onModelProviderChange}
+          isGraphical={isGraphical}
+          onGraphicalChange={onGraphicalChange}
         />
       </CardContent>
     </Card>
+    </>
   );
 });

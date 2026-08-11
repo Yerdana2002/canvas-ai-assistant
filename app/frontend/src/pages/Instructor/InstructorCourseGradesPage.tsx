@@ -3,6 +3,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { useParams, useSearchParams } from "react-router-dom";
 
 import { CanvasConnectionRequired } from "@/components/common/CanvasConnectionRequired";
+import { ReturnToChatButton } from "@/components/common/ReturnToChatButton";
 import { ActionStatusBadges } from "@/components/status/ActionStatusBadges";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -144,6 +145,12 @@ export function InstructorCourseGradesPage() {
   const { localCourseId } = useParams();
   const [searchParams] = useSearchParams();
   const parsedLocalCourseId = Number(localCourseId);
+  // Set only when the assistant sent the instructor here, so the button back
+  // to that thread appears only when there is a thread to go back to.
+  const chatParam = Number(searchParams.get("chat"));
+  const returnConversationId = Number.isFinite(chatParam) && chatParam > 0
+    ? chatParam
+    : undefined;
   const { accessToken, user } = useAuth();
   const {
     course,
@@ -597,6 +604,7 @@ export function InstructorCourseGradesPage() {
 
   return (
     <div className={pageShell}>
+      <ReturnToChatButton conversationId={returnConversationId} />
       <div className="flex flex-wrap items-start justify-between gap-4">
         <div>
           <h1 className="text-2xl font-semibold tracking-tight md:text-3xl">

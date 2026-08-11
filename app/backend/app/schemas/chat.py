@@ -188,6 +188,11 @@ class ChatRequest(BaseModel):
     # When replaying a saved limited-mode request, the chat turn completes the
     # deferred row only after a successful (non-limited-mode) reply.
     deferred_request_id: int | None = None
+    # Record how this turn was worked out, for the Graphical mode overlay. Off
+    # by default and per-turn rather than a stored preference: the instructor
+    # toggles it when they want to watch, and a turn that did not ask to be
+    # recorded runs the same code it always has (see services/trace.py).
+    graphical: bool = False
 
 
 class CourseContextRequest(BaseModel):
@@ -221,6 +226,14 @@ class ChatResponse(BaseModel):
     # something answered from the right course under the wrong tab.
     course_id: int | None = None
     course_name: str | None = None
+    # How this turn was worked out — {"total_ms": int, "nodes": [...]}. Only
+    # present when the request asked for it AND the turn produced more than one
+    # node; a turn with nothing to draw sends null rather than an empty graph.
+    # Deliberately NOT inside `reply`: reply is persisted verbatim into
+    # messages.content and fed back to the model as history on the next turn,
+    # so a trace living there would be paid for in tokens forever and would
+    # crowd out real content under HISTORY_MESSAGE_MAX_CHARS.
+    trace: dict | None = None
 
 
 class MessageResponse(BaseModel):

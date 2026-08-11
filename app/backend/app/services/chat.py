@@ -144,6 +144,7 @@ from app.services.score_range import (
     format_range,
 )
 from app.services.student import get_submission_derived_students
+from app.services.trace import emit
 from app.services.write_preview import generate_write_preview
 
 logger = logging.getLogger(__name__)
@@ -1165,7 +1166,58 @@ async def _run_tracked_read(
     call_log.status = "executed"
     call_log.completed_at = datetime.now(UTC)
     await db.flush()
+    # One emit covers every Canvas read, including the internal sub-calls a
+    # chain makes on the instructor's behalf — which is exactly the part of a
+    # turn that is otherwise invisible. This is the same lifecycle the
+    # tool_call_logs row above records; the row is for auditing after the fact,
+    # this is for watching it happen.
+    emit(
+        "read",
+        _READ_TRACE_TITLES.get(action_name, "Read from Canvas"),
+        _describe_read_result(action_name, result),
+        detail={"action": action_name, "parameters": parameters},
+        duration_ms=int(
+            (call_log.completed_at - call_log.created_at).total_seconds() * 1000
+        ) if call_log.created_at else 0,
+    )
     return result
+
+
+# What the instructor sees as the node's heading for each read. The action
+# names are internal; "fetch_submissions" is not a sentence.
+_READ_TRACE_TITLES = {
+    "fetch_courses": "Look up courses",
+    "fetch_assignments": "Look up assignments",
+    "fetch_submissions": "Read submissions",
+    "fetch_students": "Read the roster",
+    "fetch_quizzes": "Look up quizzes",
+}
+
+
+def _describe_read_result(action_name: str, result: Any) -> str:
+    """One line about what came back, for the speech bubble.
+
+    Counts rather than contents. The full payload goes in `detail` where it is
+    opened deliberately — a bubble holding twenty-four submission rows is a log
+    line flashed on screen for two seconds, which helps nobody.
+    """
+    if not isinstance(result, dict):
+        return "Done."
+    for key, noun in (
+        ("submissions", "submission"),
+        ("assignments", "assignment"),
+        ("students", "student"),
+        ("courses", "course"),
+        ("quizzes", "quiz"),
+    ):
+        rows = result.get(key)
+        if isinstance(rows, list):
+            count = len(rows)
+            plural = noun if count == 1 else (
+                "quizzes" if noun == "quiz" else f"{noun}s"
+            )
+            return f"Found {count} {plural}."
+    return "Done."
 
 
 def _coerce_int(value: Any) -> int | None:
@@ -2357,6 +2409,42 @@ async def _resolve_course_and_assignment(
                 ],
             }
 
+    # The reference the instructor typed, and the real Canvas row it turned
+    # out to mean. This is the single most reassuring node in the trace: it is
+    # where "testing event 2" stops being a phrase and becomes an assignment,
+    # and where a wrong answer would be a wrong answer about a real thing.
+    assignment_row = await db.scalar(
+        select(Assignment).where(
+            Assignment.course_id == course.id,
+            Assignment.canvas_assignment_id == str(assignment_id),
+        )
+    )
+    resolved_name = assignment_row.title if assignment_row else None
+    # Only phrase it as a translation when it actually translated something.
+    # An instructor who typed the exact title does not need to be told their
+    # words mean their words — "“testing event 2” is testing event 2" reads
+    # like the assistant is stalling.
+    if (
+        assignment_reference
+        and resolved_name
+        and _normalize_course_text(assignment_reference) != _normalize_course_text(resolved_name)
+    ):
+        bubble = f"“{assignment_reference}” is {resolved_name}, in {course.name}."
+    elif resolved_name:
+        bubble = f"Working on {resolved_name}, in {course.name}."
+    else:
+        bubble = f"Assignment {assignment_id}, in {course.name}."
+    emit(
+        "assignment_ref",
+        "Resolve the assignment",
+        bubble,
+        detail={
+            "reference": assignment_reference,
+            "assignment_id": assignment_id,
+            "assignment_name": resolved_name,
+            "course": course.name,
+        },
+    )
     return course, assignment_id
 
 
@@ -3771,6 +3859,27 @@ async def _resolve_grade_target(
         db, user, course, assignment_id, action, assignment_name=assignment_name
     )
     if audience_result is not None:
+        # The judgement call worth showing. On an assignment out of 200,
+        # "between 70 and 90" read as percent and read as points select
+        # opposite halves of the class — the instructor cannot catch that
+        # anywhere else in the flow, because both readings look equally
+        # plausible in the summary.
+        emit(
+            "audience",
+            "Work out who this is for",
+            _describe_audience(action, audience_result),
+            detail={
+                "spec": getattr(action, "audience", None).model_dump()
+                if getattr(action, "audience", None) is not None
+                else None,
+                "basis_explanation": audience_result.basis_explanation,
+                "students": [r.get("name") for r in audience_result.recipients],
+                # Already a count, not a list — active students held out for
+                # having no submission to score.
+                "excluded_no_submission": audience_result.excluded_no_submission,
+            },
+            status="clarify" if audience_result.clarify is not None else "ok",
+        )
         if audience_result.clarify is not None:
             return audience_result.clarify
         if not audience_result.recipients:
@@ -4107,6 +4216,25 @@ async def _resolve_action_audience(
     return None
 
 
+def _describe_audience(action: Any, resolved: ResolvedAudience) -> str:
+    """The criterion, and who it actually caught.
+
+    Names them when the group is small enough to name. A list of nine is a
+    wall of text in a bubble that holds the screen for a second and a half, so
+    past that it is a count and the names live in `detail`.
+    """
+    if resolved.clarify is not None:
+        return "That could be read more than one way — asking before I write."
+    names = [r.get("name") for r in resolved.recipients if r.get("name")]
+    count = len(resolved.recipients)
+    if count == 0:
+        return "Nobody matches that."
+    who = ", ".join(names[:3]) + (f", and {count - 3} more" if count > 3 else "")
+    basis = (resolved.basis_explanation or "").strip()
+    lead = f"{basis} " if basis else ""
+    return f"{lead}{count} student{'' if count == 1 else 's'}: {who}."
+
+
 async def _assignment_points_possible(
     db: AsyncSession, course: Course, assignment_id: int
 ) -> float | None:
@@ -4244,6 +4372,29 @@ def _build_grade_handoff_result(
                 },
             }
         student_ids = [row["user_id"] for row in student_grades]
+        # Every student's own before-and-after. "+2" is one instruction but
+        # twenty-three different marks, and this is the only place in the whole
+        # flow where the instructor can see the arithmetic rather than trust it.
+        shown = ", ".join(
+            f"{row['name']} {_format_grade_value(row['current_score'])}→{row['new_grade']}"
+            for row in student_grades[:3]
+        )
+        more = len(student_grades) - 3
+        emit(
+            "grade_math",
+            "Work out each new grade",
+            f"{shown}{f', and {more} more' if more > 0 else ''}."
+            + (
+                f" {len(skipped)} left out — no grade yet to adjust."
+                if skipped
+                else ""
+            ),
+            detail={
+                "delta": delta,
+                "targets": student_grades,
+                "skipped_ungraded": len(skipped),
+            },
+        )
 
     student_count = len(student_ids)
     assignment_label = (
@@ -4765,6 +4916,10 @@ async def _ensure_feedback_is_written(
     if not drafted:
         return action
 
+    # The drafted words themselves, not a description of them. "Wrote the
+    # feedback" tells the instructor nothing they cannot infer; the actual
+    # sentence is the thing they want to check before it reaches a student.
+    emit("draft", "Write the feedback", drafted, detail={"feedback": drafted})
     proposed["feedback"] = drafted
     if action.action == "update_grade":
         return action.model_copy(update={"feedback": drafted})
@@ -5486,6 +5641,58 @@ def _step_budget_exhausted_response(loop_steps: list[dict]) -> dict:
             message += f" Here's what I found so far: {last_summary}"
     message += " Could you narrow down what you'd like me to do next?"
     return {"action": "respond", "message": message}
+
+
+def _describe_intent(action: Any) -> str:
+    """What the assistant took the request to be, in its own words where it
+    has them. The model's summary is written for a human already; a generated
+    sentence from the action name is the fallback, not the preference."""
+    summary = getattr(action, "summary", None)
+    if isinstance(summary, str) and summary.strip():
+        return summary.strip()
+    name = getattr(action, "action", "") or ""
+    if name == "intent_preview":
+        proposed = getattr(action, "proposed_action", None) or {}
+        name = proposed.get("action", name)
+    return {
+        "update_grade": "They want to change grades or leave feedback.",
+        "send_message": "They want to send something to students.",
+        "create_assignment": "They want a new assignment.",
+        "create_quiz": "They want a new quiz.",
+        "update_assignment": "They want to change an assignment.",
+        "clarify": "Something here is ambiguous — I need to ask.",
+        "respond": "This one I can just answer.",
+    }.get(name, f"Working out a {name.replace('_', ' ')}.")
+
+
+def _describe_outcome(result: dict) -> tuple[str, str, str, str]:
+    """(kind, title, bubble, status) for whatever a step finally produced."""
+    if result.get("clarify"):
+        return (
+            "clarify",
+            "Ask before writing",
+            result.get("question") or "I need to check something first.",
+            "clarify",
+        )
+    if result.get("error"):
+        return "error", "Ran into a problem", str(result.get("error")), "error"
+    if result.get("intent_preview"):
+        proposed = result.get("proposed_action") or {}
+        name = (proposed.get("action") or "change").replace("_", " ")
+        return (
+            "preview",
+            "Ready for approval",
+            f"Prepared the {name} — nothing reaches Canvas until you confirm.",
+            "ok",
+        )
+    if result.get("grade_handoff"):
+        return (
+            "preview",
+            "Ready for approval",
+            "Grades are staged in the Grades tab for you to review and approve.",
+            "ok",
+        )
+    return "answer", "Answer", result.get("message") or "Done.", "ok"
 
 
 def _prepare_plan_steps(
@@ -7552,6 +7759,17 @@ async def handle_chat_message(
                         )
                     )
                 )
+            # What the assistant decided this turn is, before it does any of
+            # it. First node of the trace on an ordinary turn, and the only one
+            # that is about interpretation rather than about Canvas.
+            if step == 1:
+                emit(
+                    "intent",
+                    "Read the request",
+                    _describe_intent(action),
+                    detail={"action": getattr(action, "action", None)},
+                )
+
             if isinstance(action, ActionPlanAction):
                 # Two or more actions in one sentence. Queue them and let the
                 # loop run each through the ordinary dispatch below — nothing
@@ -7572,6 +7790,20 @@ async def handle_chat_message(
                     break
                 plan_queue = _prepare_plan_steps(action, course_name_from_llm)
                 plan_active = True
+                emit(
+                    "plan",
+                    "Split it into steps",
+                    action.summary
+                    or (
+                        f"{len(plan_queue)} things to do: "
+                        + ", ".join(
+                            step.get("action", "?").replace("_", " ")
+                            for step in plan_queue
+                        )
+                        + "."
+                    ),
+                    detail={"steps": [s.get("action") for s in plan_queue]},
+                )
                 # The plan's own steps on top of the ordinary allowance, so a
                 # ten-action request is not silently truncated by a budget
                 # sized for model-driven chaining. Each step still spends its
@@ -7974,6 +8206,14 @@ async def handle_chat_message(
     if plan_results:
         result = plan_results[0]
         plan_extra_results = plan_results[1:]
+
+    # The last node(s): what the instructor is about to be handed. Emitted for
+    # every surfaced result, so a two-write plan ends on two nodes and the
+    # graph visibly finishes twice — which is the shape of what was asked for.
+    for produced in plan_results or [result]:
+        if isinstance(produced, dict):
+            kind, title, bubble, status = _describe_outcome(produced)
+            emit(kind, title, bubble, status=status)
 
     # Grade resolver clarifications are the only path allowed to retain grade
     # values across turns. Generic LLM clarify payloads stay memory-safe.

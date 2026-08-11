@@ -451,8 +451,33 @@ function buildStructuredAnalyticsResponse(
   return undefined;
 }
 
+// "+2" / "-3" — an adjustment, not a grade. Mirrors parse_grade_delta in
+// chat.py, which is the definition this has to agree with.
+const relativeGradePattern = /^[+-]\s*\d+(?:\.\d+)?$/;
+
+/** A grade value, or nothing when it is a relative adjustment.
+ *
+ * new_grade carries the instructor's literal words, and for "bump them by 2"
+ * that is "+2". Every grade box downstream takes an absolute value — the
+ * Grades tab's own validator rejects a leading sign outright, so prefilling
+ * one does not merely look wrong, it disables Preview and dead-ends the
+ * workflow the handoff existed to start.
+ *
+ * The adjustment is not lost by dropping it here: the server already resolved
+ * it into a real per-student target against each student's actual score, and
+ * those are what the page fills in. This only stops the instructor's shorthand
+ * being pasted somewhere it cannot mean anything.
+ */
+function absoluteGradeOnly(value: string | undefined): string | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  return relativeGradePattern.test(value.trim()) ? undefined : value;
+}
+
 function buildGradeHandoffAction(
   handoff: Record<string, unknown> | undefined,
+  conversationId?: number,
 ): AssistantResponse["interpretedAction"] | undefined {
   // update_grade no longer renders as a chat approval card. The resolver still
   // does the hard work, but the action card opens the dedicated Grades tab so
@@ -503,9 +528,10 @@ function buildGradeHandoffAction(
         studentIds,
         grade: studentGrades?.length
           ? undefined
-          : readString(handoff.new_grade),
+          : absoluteGradeOnly(readString(handoff.new_grade)),
         studentGrades,
         feedback,
+        conversationId,
       }),
     },
   };
@@ -552,7 +578,10 @@ function buildGradeClarifyHandoffAction(
       href: instructorCourseGradesPrefillPath(courseId, {
         assignmentId: readNumber(partialPlan.assignment_id),
         studentIds,
-        grade: readString(partialPlan.new_grade),
+        // A clarify has resolved no per-student targets, so there is nothing
+        // here to guard the way the handoff above guards itself — this is the
+        // path a "+2" actually reached the box through.
+        grade: absoluteGradeOnly(readString(partialPlan.new_grade)),
         feedback,
       }),
     },
@@ -893,7 +922,10 @@ function buildFeedbackDraftNavigateTo(
             : undefined,
         assignmentName,
         studentName,
-        newGrade: readString(proposed.new_grade),
+        // Same reason as the Grades tab: the feedback form's grade field is
+        // required and validated as an absolute value, so a "+2" seeded here
+        // fails its own schema on arrival.
+        newGrade: absoluteGradeOnly(readString(proposed.new_grade)),
         feedback: readString(proposed.feedback),
         conversationId,
       },
@@ -1259,6 +1291,7 @@ function mapReplyBody(
   if (reply.action === "respond") {
     const gradeHandoff = buildGradeHandoffAction(
       reply.grade_handoff as Record<string, unknown> | undefined,
+      conversationId,
     );
     if (gradeHandoff) {
       return {

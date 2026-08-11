@@ -670,5 +670,24 @@ describe("InstructorCourseGradesPage", () => {
       expect(screen.getByRole("button", { name: "Preview change" })).toBeDisabled();
       expect(mockedPreviewGradeUpdate).not.toHaveBeenCalled();
     });
+
+    it("offers a way back to the chat that sent the instructor here", async () => {
+      // Unlike the other handoffs this one travels by URL, so the thread id
+      // has to ride along as a query param or the trip back is lost.
+      renderPage("/courses/7/grades?assignmentId=10&studentIds=42&chat=3153");
+
+      expect(
+        await screen.findByRole("button", { name: "Back to chat" }),
+      ).toBeInTheDocument();
+    });
+
+    it("shows no back button when the grades tab was opened directly", async () => {
+      renderPage("/courses/7/grades?assignmentId=10");
+
+      await screen.findByRole("cell", { name: "Coin" });
+      expect(
+        screen.queryByRole("button", { name: "Back to chat" }),
+      ).not.toBeInTheDocument();
+    });
   });
 });

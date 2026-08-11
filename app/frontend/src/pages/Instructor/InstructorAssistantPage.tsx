@@ -150,6 +150,13 @@ export function InstructorAssistantPage() {
     null,
   );
   const [llmProviders, setLlmProviders] = useState<InstructorLlmProvider[]>([]);
+  // Graphical mode lives HERE, above chatSessionKey, not inside ChatWindow.
+  // That key remounts the chat on a course-context sync, a tab select and a
+  // new conversation — all things an instructor does immediately before
+  // typing — and any state held inside would silently reset to its default
+  // in between flipping the switch and sending the message. Holding it here
+  // is the same reason modelSettings is held here.
+  const [isGraphical, setIsGraphical] = useState(false);
   const [conversations, setConversations] = useState<ConversationSummary[]>([]);
   const [selectedConversation, setSelectedConversation] =
     useState<ConversationResponse | null>(null);
@@ -966,6 +973,8 @@ export function InstructorAssistantPage() {
             modelSettings={llmSettings}
             llmProviders={llmProviders}
             onModelProviderChange={handleModelProviderChange}
+            isGraphical={isGraphical}
+            onGraphicalChange={setIsGraphical}
           />
         </div>
 

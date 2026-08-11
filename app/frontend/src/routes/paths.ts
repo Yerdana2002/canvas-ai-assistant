@@ -97,6 +97,11 @@ export function instructorCourseGradesPrefillPath(
     // instead of `grade`, never alongside it.
     studentGrades?: Array<[number | string, string]>;
     feedback?: string | null;
+    /** The chat this handoff came from, so the Grades tab can offer a way
+     * back to it. In the URL rather than navigation state because that is how
+     * everything else on this path travels — and unlike state, it survives the
+     * reload an instructor may well do while reviewing grades. */
+    conversationId?: number;
   },
 ) {
   // AI grade requests resolve real Canvas-backed ids server-side, then land
@@ -120,6 +125,9 @@ export function instructorCourseGradesPrefillPath(
   }
   if (options?.feedback) {
     params.set("feedback", options.feedback);
+  }
+  if (options?.conversationId !== undefined) {
+    params.set("chat", String(options.conversationId));
   }
 
   const query = params.toString();

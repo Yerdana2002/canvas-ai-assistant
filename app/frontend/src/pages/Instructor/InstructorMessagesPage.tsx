@@ -1,4 +1,5 @@
 import { CanvasConnectionRequired } from "@/components/common/CanvasConnectionRequired";
+import { ReturnToChatButton } from "@/components/common/ReturnToChatButton";
 import { MessageInboxPanel } from "@/components/messages/MessageInboxPanel";
 import {
   MessageDraftPage,
@@ -57,6 +58,10 @@ export function InstructorMessagesPage() {
   const [handoffDraft, setHandoffDraft] = useState<
     AiMessageDraftLocationState["aiMessageDraft"] | null
   >(initialAiDraft ?? null);
+  // Captured once, and deliberately not read off handoffDraft: that is cleared
+  // on leaving Compose, which is exactly when someone has saved the draft and
+  // wants to go back to the thread they were in.
+  const [returnConversationId] = useState(() => initialAiDraft?.conversationId);
   const [fetchOptions, setFetchOptions] =
     useState<FetchMessageDraftOptions | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -331,6 +336,7 @@ export function InstructorMessagesPage() {
 
   return (
     <div className="relative flex flex-1 flex-col gap-4 p-4 md:p-6 lg:p-8">
+      <ReturnToChatButton conversationId={returnConversationId} />
       <header className="space-y-1">
         <h1 className="text-2xl font-semibold tracking-tight md:text-3xl">
           Messages

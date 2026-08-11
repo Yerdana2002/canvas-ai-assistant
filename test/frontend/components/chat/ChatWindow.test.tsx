@@ -1,6 +1,6 @@
 import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { StrictMode } from "react";
+import { StrictMode, useState } from "react";
 import { MemoryRouter } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -214,6 +214,144 @@ describe("ChatWindow", () => {
       screen.getByRole("link", { name: /Open quiz creation form/i }),
     ).toBeInTheDocument();
     expect(mockNavigate).not.toHaveBeenCalled();
+  });
+
+  // The wiring this test exists for was never proven end to end, and the
+  // symptom of it being broken is indistinguishable from the feature being
+  // off: the toggle flips, nothing appears, and there is no way to tell
+  // whether the flag never reached the request or the trace never reached the
+  // screen. Both halves are asserted here.
+  it("asks for a trace when Graphical is on and renders what comes back", async () => {
+    // Reduced motion, so TraceOverlay stands aside and the reply is not held
+    // for thirteen seconds. This test is about the request and the rendering;
+    // the choreography has its own file.
+    vi.stubGlobal(
+      "matchMedia",
+      vi.fn().mockImplementation((query: string) => ({
+        matches: true,
+        media: query,
+        onchange: null,
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        addListener: vi.fn(),
+        removeListener: vi.fn(),
+        dispatchEvent: vi.fn(),
+      })),
+    );
+    const user = userEvent.setup();
+    mockedSendAssistantMessage.mockResolvedValueOnce({
+      content: "Grades are staged in the Grades tab.",
+      conversationId: 1,
+      trace: {
+        totalMs: 4200,
+        nodes: [
+          {
+            id: "n1", parents: [], kind: "intent", title: "Read the request",
+            bubble: "They want to change grades or leave feedback.",
+            detail: {}, status: "ok", startedMs: 0, durationMs: 0,
+          },
+          {
+            id: "n2", parents: ["n1"], kind: "audience", title: "Work out who this is for",
+            bubble: "2 students: Alice Chen, Bao Tran.",
+            detail: {}, status: "ok", startedMs: 900, durationMs: 40,
+          },
+          {
+            id: "n3", parents: ["n2"], kind: "grade_math", title: "Work out each new grade",
+            bubble: "Alice Chen 78→80, Bao Tran 88→90.",
+            detail: {}, status: "ok", startedMs: 1200, durationMs: 5,
+          },
+        ],
+      },
+    });
+
+    // Rendered through a stateful holder because the page owns the switch —
+    // see the remount test below for why it cannot live inside ChatWindow.
+    function Harness() {
+      const [isGraphical, setIsGraphical] = useState(false);
+      return (
+        <ChatWindow isGraphical={isGraphical} onGraphicalChange={setIsGraphical} />
+      );
+    }
+    renderWithInstitution(<Harness />);
+
+    const toggle = screen.getByRole("switch", { name: "Graphical" });
+    expect(toggle).toHaveAttribute("aria-checked", "false");
+    await user.click(toggle);
+    expect(toggle).toHaveAttribute("aria-checked", "true");
+
+    await user.type(
+      screen.getByRole("textbox", { name: "Chat message" }),
+      "bump everyone between 75 and 90 by 2",
+    );
+    await user.click(screen.getByRole("button", { name: "Send message" }));
+
+    // The flag actually left the client.
+    await waitFor(() =>
+      expect(mockedSendAssistantMessage).toHaveBeenCalledWith(
+        "test-token",
+        "bump everyone between 75 and 90 by 2",
+        expect.objectContaining({ graphical: true }),
+      ),
+    );
+
+    // And the trace is on screen without a second click — it only exists
+    // because the instructor asked for it, so making them open it too would
+    // be opting in twice.
+    expect(
+      await screen.findByText("Alice Chen 78→80, Bao Tran 88→90."),
+    ).toBeInTheDocument();
+    expect(screen.getByText(/3 steps/)).toBeInTheDocument();
+  });
+
+  // The bug that made Graphical look completely broken, and the reason the
+  // test above passed while the real page did not: ChatWindow is key-remounted
+  // by InstructorAssistantPage on course-context sync, tab select and new
+  // chat — all things an instructor does immediately before typing. With the
+  // switch owned here, flipping it and then picking a course reset it to off,
+  // and the request went out with graphical: false. It has to be owned above
+  // the key, so a remount cannot forget it.
+  it("keeps the Graphical switch on across a remount", () => {
+    const onGraphicalChange = vi.fn();
+    const { rerender } = renderWithInstitution(
+      <ChatWindow key="session-1" isGraphical onGraphicalChange={onGraphicalChange} />,
+    );
+    expect(screen.getByRole("switch", { name: "Graphical" })).toHaveAttribute(
+      "aria-checked",
+      "true",
+    );
+
+    rerender(
+      <ChatWindow key="session-2" isGraphical onGraphicalChange={onGraphicalChange} />,
+    );
+
+    expect(screen.getByRole("switch", { name: "Graphical" })).toHaveAttribute(
+      "aria-checked",
+      "true",
+    );
+  });
+
+  it("does not ask for a trace while Graphical is off", async () => {
+    const user = userEvent.setup();
+    mockedSendAssistantMessage.mockResolvedValueOnce({
+      content: "Here are your assignments.",
+      conversationId: 1,
+    });
+
+    renderWithInstitution(<ChatWindow />);
+    await user.type(
+      screen.getByRole("textbox", { name: "Chat message" }),
+      "show my assignments",
+    );
+    await user.click(screen.getByRole("button", { name: "Send message" }));
+
+    await waitFor(() =>
+      expect(mockedSendAssistantMessage).toHaveBeenCalledWith(
+        "test-token",
+        "show my assignments",
+        expect.objectContaining({ graphical: false }),
+      ),
+    );
+    expect(screen.queryByText(/steps ·/)).not.toBeInTheDocument();
   });
 
   // An action plan turn produces several cards. Auto-navigating on the first

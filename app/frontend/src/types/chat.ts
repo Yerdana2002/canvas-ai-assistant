@@ -85,6 +85,27 @@ export interface RiskMetadata {
   technical_details: Record<string, unknown>;
 }
 
+/** One thing the assistant worked out, mirroring TraceNode in
+ * services/trace.py. `kind` is deliberately a plain string rather than a
+ * union: the backend owns the vocabulary, and a kind this build has never
+ * heard of should render with a fallback style, not fail to render. */
+export interface TraceNode {
+  id: string;
+  parents: string[];
+  kind: string;
+  title: string;
+  bubble: string;
+  detail: Record<string, unknown>;
+  status: string;
+  startedMs: number;
+  durationMs: number;
+}
+
+export interface TracePayload {
+  totalMs: number;
+  nodes: TraceNode[];
+}
+
 export interface ChatMessage {
   id: string;
   role: ChatMessageRole;
@@ -112,6 +133,17 @@ export interface ChatMessage {
    * made-up statistic for what it is rather than the number being
    * silently rewritten to "[grade redacted]" (bugs 12 and 13). */
   unverifiedClaims?: string[];
+  /** How this turn was worked out, when Graphical mode recorded it. Present
+   * only on the message the turn produced, so the replay button sits on the
+   * reply it explains rather than in some global panel. */
+  trace?: TracePayload;
+  /** Graphical was on when this turn was sent. Kept separate from `trace`
+   * because the two disagree in exactly the case worth reporting: the
+   * instructor asked to see the working and none came back. Without this the
+   * UI cannot tell "not requested" from "requested and missing", and both
+   * render as nothing at all — which is indistinguishable from the toggle
+   * being broken. */
+  traceRequested?: boolean;
 }
 
 export interface AssistantContext {
@@ -158,6 +190,10 @@ export interface AssistantResponse {
    * confirmable/cancelable preview, shown alongside it. See
    * additional_previews in chat.py's _persist_additional_message_previews. */
   additionalPreviews?: AssistantResponse[];
+  /** See ChatMessage.trace. Sent alongside `reply` rather than inside it,
+   * because reply is persisted verbatim and replayed to the model as history
+   * — a trace living there would be paid for in tokens on every later turn. */
+  trace?: TracePayload;
 }
 
 /** A starter action on the assistant's empty chat. Carries no prompt of its

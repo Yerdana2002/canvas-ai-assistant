@@ -1,6 +1,7 @@
 import { Send, Square } from "lucide-react";
 import { useState, type FormEvent, type KeyboardEvent } from "react";
 
+import { ChatGraphicalToggle } from "@/components/chat/ChatGraphicalToggle";
 import { ChatModelSwitcher } from "@/components/chat/ChatModelSwitcher";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
@@ -18,6 +19,8 @@ interface ChatInputProps {
   modelSettings?: LlmProviderSettings | null;
   llmProviders?: InstructorLlmProvider[];
   onModelProviderChange?: (providerId: LlmProviderId) => void;
+  isGraphical?: boolean;
+  onGraphicalChange?: (isOn: boolean) => void;
 }
 
 export function ChatInput({
@@ -30,6 +33,8 @@ export function ChatInput({
   modelSettings = null,
   llmProviders = [],
   onModelProviderChange,
+  isGraphical = false,
+  onGraphicalChange,
 }: ChatInputProps) {
   const [value, setValue] = useState(initialValue);
 
@@ -89,7 +94,7 @@ export function ChatInput({
         />
 
         <div className="flex items-center justify-between gap-2 px-2 pb-1.5">
-          <div className="min-w-0">
+          <div className="flex min-w-0 items-center gap-1">
             {modelSettings && onModelProviderChange ? (
               <ChatModelSwitcher
                 settings={modelSettings}
@@ -100,6 +105,13 @@ export function ChatInput({
             ) : (
               <span className="px-2 text-xs text-muted-foreground">Model</span>
             )}
+            {onGraphicalChange ? (
+              <ChatGraphicalToggle
+                isOn={isGraphical}
+                onChange={onGraphicalChange}
+                disabled={isDisabled || isLoading}
+              />
+            ) : null}
           </div>
 
           <Button

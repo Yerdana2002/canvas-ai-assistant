@@ -781,6 +781,73 @@ describe("mapChatReply", () => {
     expect(href).toContain("feedback=Nice+work.");
   });
 
+  // "+2" is the instructor's shorthand, not a grade. Every grade box
+  // downstream validates an absolute value and rejects a leading sign, so
+  // seeding one disables Preview and dead-ends the workflow the handoff
+  // existed to start. The adjustment is not lost: the server already resolved
+  // it per student against their real scores.
+  it("never seeds a relative adjustment into a grade box", () => {
+    const clarify = mapChatReply(
+      {
+        action: "clarify",
+        clarify: true,
+        question: "Which assignment did you mean?",
+        partial_plan: {
+          action: "update_grade",
+          local_course_id: 5,
+          assignment_reference: "testing event 2",
+          new_grade: "+2",
+        },
+      },
+      false,
+    );
+    expect(clarify.interpretedAction?.primaryLink?.href ?? "").not.toMatch(
+      /[?&]grade=/,
+    );
+
+    const feedbackForm = mapChatReply(
+      {
+        intent_preview: true,
+        summary: "Update grades.",
+        proposed_action: {
+          action: "update_grade",
+          local_course_id: 5,
+          assignment_id: 222,
+          student_id: 11,
+          new_grade: "+2",
+          feedback: "Well done.",
+        },
+      },
+      false,
+    );
+    const draft = feedbackForm.navigateTo?.state as
+      | { aiFeedbackDraft?: { newGrade?: string; feedback?: string } }
+      | undefined;
+    expect(draft?.aiFeedbackDraft?.newGrade).toBeUndefined();
+    expect(draft?.aiFeedbackDraft?.feedback).toBe("Well done.");
+  });
+
+  it("still seeds an absolute grade, which is not an adjustment", () => {
+    const result = mapChatReply(
+      {
+        action: "clarify",
+        clarify: true,
+        question: "Which assignment did you mean?",
+        partial_plan: {
+          action: "update_grade",
+          local_course_id: 5,
+          assignment_reference: "testing event 2",
+          new_grade: "85",
+        },
+      },
+      false,
+    );
+
+    expect(result.interpretedAction?.primaryLink?.href ?? "").toContain(
+      "grade=85",
+    );
+  });
+
   // The assistant re-resolves the course from the message, so a preview can be
   // for a course other than the selected one — "create an assignment ... for
   // Capstone Project" while COSTCO is active. Surfacing the resolved id is
